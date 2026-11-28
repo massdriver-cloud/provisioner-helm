@@ -18,6 +18,12 @@ config_path="$entrypoint_dir/config.json"
 envs_path="$entrypoint_dir/envs.json"
 secrets_path="$entrypoint_dir/secrets.json"
 
+# shellcheck source=stash.sh
+source "$(dirname "${BASH_SOURCE[0]}")/stash.sh"
+stash_init
+trap 'stash_finish $?' EXIT
+stash_step_start
+
 # Utility function for extracting JSON booleans with default values (since jq "//" doesn't work for properly for booleans)
 jq_bool_default() {
   local query="${1:-}"
@@ -43,6 +49,7 @@ evaluate_checkov() {
         if [ "$checkov_halt_on_failure" = "false" ]; then
             checkov_flags+=(--soft-fail)
         fi
+        checkov_flags+=("${stash_checkov_args[@]}")
 
         checkov -d . --framework helm --var-file params_values.yaml --var-file connections_values.yaml --var-file envs_values.yaml --var-file secrets_values.yaml "${checkov_flags[@]}"
     fi
@@ -62,6 +69,7 @@ skip_crds=$(jq_bool_default '.skip_crds' false "$config_path")
 checkov_enabled=$(jq_bool_default '.checkov.enable' true "$config_path")
 checkov_quiet=$(jq_bool_default '.checkov.quiet' true "$config_path")
 checkov_halt_on_failure=$(jq_bool_default '.checkov.halt_on_failure' false "$config_path")
+stash_checkov "$checkov_halt_on_failure"
 
 # Extract remote chart configuration
 chart_repo=$(jq -r '.chart.repo // empty' "$config_path")
