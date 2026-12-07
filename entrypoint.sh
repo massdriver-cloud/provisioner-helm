@@ -31,10 +31,27 @@ jq_bool_default() {
   
   jq -r "if $query == null then $default else $query end" "$data"
 }
+# Utility function for creating an attestation. An attestation that can't be
+# created never fails the deployment.
+attest() {
+    if ! xo attestation "$@"; then
+        echo -e "${YELLOW}Warning: could not create the $1 attestation. Continuing.${NC}"
+    fi
+}
+
 # Utility function for evaluating Checkov policies
 evaluate_checkov() {
     if [ "$checkov_enabled" = "true" ]; then
         echo "Evaluating Checkov policies..."
+
+        # The compliance attestation reads a full JSON report, which --quiet would
+        # cut down to failed checks, so it gets a run of its own.
+        if checkov -d . --framework helm --var-file params_values.yaml --var-file connections_values.yaml --var-file envs_values.yaml --var-file secrets_values.yaml --soft-fail -o json > checkov.json; then
+            attest compliance --format checkov --input checkov.json
+        else
+            echo -e "${YELLOW}Warning: could not run Checkov for the compliance attestation. Continuing.${NC}"
+        fi
+
         checkov_flags=()
 
         if [ "$checkov_quiet" = "true" ]; then
@@ -267,6 +284,29 @@ helm "${helm_command[@]}" "${helm_args[@]}" --kube-apiserver "$k8s_apiserver" --
 if [ "$chart_type" = "remote" ]; then
     helm repo remove temp-repo 2>/dev/null || true
 fi
+
+# Attest to the objects in the release. The cluster's copy of each object
+# tells xo which objects are cluster-scoped, which a manifest doesn't say.
+helm_version=$(helm version --template '{{.Version}}' || true)
+case "$MASSDRIVER_DEPLOYMENT_ACTION" in
+  provision)
+    if helm --kube-apiserver "$k8s_apiserver" --kube-token "$k8s_token" --kube-ca-file "$k8s_cacert_file" get manifest "$release_name" --namespace "$namespace" > manifest.yaml; then
+      objects_args=()
+      if helm --kube-apiserver "$k8s_apiserver" --kube-token "$k8s_token" --kube-ca-file "$k8s_cacert_file" status "$release_name" --namespace "$namespace" -o json | jq '{kind: "List", items: [.info.resources[]?[]]}' > objects.json; then
+        objects_args=(--objects objects.json)
+      fi
+      attest inventory --tool helm --tool-version "$helm_version" --input manifest.yaml --namespace "$namespace" "${objects_args[@]}"
+    else
+      echo -e "${YELLOW}Warning: could not read the release manifest for the inventory attestation. Continuing.${NC}"
+    fi
+    ;;
+
+  decommission)
+    # The release is gone, so the inventory is empty.
+    : > manifest.yaml
+    attest inventory --tool helm --tool-version "$helm_version" --input manifest.yaml --namespace "$namespace"
+    ;;
+esac
 
 # Publish or delete resources based on deployment action
 case "$MASSDRIVER_DEPLOYMENT_ACTION" in
